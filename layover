@@ -34,6 +34,12 @@ import time
 import urllib.error
 import urllib.request
 
+# Layover.app starts this script with a short PATH (no /usr/sbin), and system_profiler, ioreg and sysctl
+# live there: without them `flight --set-offline` died in the controller check before it reached the switch.
+for _d in ("/usr/sbin", "/sbin"):
+    if _d not in os.environ.get("PATH", "").split(":"):
+        os.environ["PATH"] = os.environ.get("PATH", "") + ":" + _d
+
 APP_NAME = "Layover"
 VERSION = "0.1.0"
 
@@ -138,7 +144,7 @@ DEFAULT_CONFIG = {
     "steam_api_key": "",       # optional: exact owned-games list via the Steam Web API (steamcommunity.com/dev/apikey)
     "online_lookups": True,    # `layover compat` may ask the Steam store and ProtonDB (cached 7 days; never on the library path)
 }
-GAME_KEYS = ("renderer", "msync", "fps_cap", "battery_fps_cap", "battery_saver", "metal_hud", "steam_overlay", "retina", "metalfx", "advertise_avx", "d3dmetal_identity")
+GAME_KEYS = ("renderer", "msync", "fps_cap", "battery_fps_cap", "battery_saver", "metal_hud", "steam_overlay", "retina", "metalfx", "advertise_avx", "d3dmetal_identity", "native_vcrun")
 
 MICROSOFT_VID = 0x045E
 
@@ -253,6 +259,18 @@ def battery():
     out = sh(["pmset", "-g", "batt"])
     m = re.search(r"(\d+)%;\s*(\w[\w ]*?);", out)
     return (int(m.group(1)), m.group(2)) if m else (None, None)
+
+
+def battery_wh():
+    """What a full charge holds today, in Wh (the battery's current full capacity x its nominal voltage); None if unknown."""
+    t = sh(["ioreg", "-rw0", "-c", "AppleSmartBattery"])
+    m = re.search(r'"AppleRawMaxCapacity" ?= ?(\d+)', t)
+    v = re.search(r'"Voltage" ?= ?(\d+)', t)
+    if not m or not v:
+        return None
+    volts = int(v.group(1)) / 1000
+    cells = max(1, round(volts / 3.9))          # 3 cells in series in a MacBook Pro, 3.82 V nominal each
+    return int(m.group(1)) * cells * 3.82 / 1000
 
 
 def uptime_days():
@@ -374,7 +392,58 @@ def resolve_renderer(cfg, game=None, games=None):
 
 
 # --------------------------------------------------------------------------- wine plumbing
-D3DMETAL_IDENTITIES = ("apple", "amd")
+D3DMETAL_IDENTITIES = ("apple", "amd", "nvidia")
+# The "nvidia" identity is what makes a game offer DLSS, which D3DMetal runs on Apple's MetalFX upscaler
+# (D3DM_ENABLE_METALFX). The IDs are a GeForce RTX 4090's; the driver version is what a game reads from the
+# registry (32.0.15.7283 = NVIDIA 572.83; Spider-Man 2 warns below 566.36).
+NVIDIA_GPU = (0x10DE, 0x2684)
+NVIDIA_DRIVER_VERSION = "32.0.15.7283"
+
+
+def d3dmetal_identity(cfg, game=None):
+    g = cfg["games"].get(str(game), {}) if game else {}
+    return g.get("d3dmetal_identity", cfg.get("d3dmetal_identity", "apple"))
+
+
+def ensure_nvngx_link():
+    """This Wine build checks nvngx.dll's signature on the copy at $CX_D3DMETALPATH/wine/x86_64-windows (CrossOver's
+    folder layout); ours has wine/ next to external/, so without this link the game's DLSS start-up reads the
+    unsigned stub in system32 and fails with NVSDK_NGX_Result_FAIL_FeatureNotSupported."""
+    link = os.path.join(ENGINE_RENDERERS, "d3dmetal", "external", "wine")
+    if not os.path.lexists(link) and os.path.isdir(os.path.join(ENGINE_RENDERERS, "d3dmetal", "wine")):
+        try:
+            os.symlink("../wine", link)
+        except OSError:
+            pass
+
+
+def register_nvidia_gpu(cfg):
+    """Give the "nvidia" identity a display-adapter driver entry in the prefix registry, so a game that looks its
+    DXGI adapter up there finds it (Spider-Man 2 otherwise shows "No installed graphics card" and an old-driver
+    warning). Wine rebuilds the display entries every time the prefix boots and drops ours, so this runs at every
+    launch, after Steam is up and before the game starts."""
+    gpu = registered_gpu()
+    desc = gpu[2] if gpu else "Apple GPU"
+    guid = "{4D36E968-E325-11CE-BFC1-08002BE10318}"
+    hw = "PCI\\VEN_%04X&DEV_%04X&SUBSYS_00000000&REV_00" % NVIDIA_GPU
+    cur = "HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\"
+    multi = ",".join("%02x" % ord(c) for c in hw) + ",00,00"
+    reg = "\r\n".join([
+        "REGEDIT4", "",
+        f"[{cur}Enum\\{hw}\\00000000]",
+        '"Class"="Display"', f'"ClassGUID"="{guid}"', f'"DeviceDesc"="{desc}"',
+        f'"Driver"="{guid}\\\\0007"', f'"HardwareID"=hex(7):{multi}', "",
+        f"[{cur}Control\\Class\\{guid}\\0007]",
+        '"DriverDate"="1-30-2025"', f'"DriverDesc"="{desc}"', f'"DriverVersion"="{NVIDIA_DRIVER_VERSION}"',
+        '"MatchingDeviceId"="PCI\\\\VEN_%04X&DEV_%04X"' % NVIDIA_GPU, '"ProviderName"="NVIDIA"', ""])
+    path = os.path.join(ROOT, "cache", "nvidia-gpu.reg")
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(reg)
+    except OSError:
+        return False
+    return wine(cfg, ["regedit", "/S", "Z:" + path.replace("/", "\\")]) == 0
 
 
 def registered_gpu():
@@ -388,8 +457,8 @@ def registered_gpu():
         return None
     for m in re.finditer(r"^\[System\\\\(?:CurrentControlSet|ControlSet001)\\\\Enum\\\\PCI\\\\VEN_([0-9A-Fa-f]{4})&DEV_([0-9A-Fa-f]{4})[^\]]*\] \d+\n((?:[^\n]*\n)*?)\n", text, re.M):
         body = m.group(3)
-        if '"Class"="Display"' not in body:
-            continue
+        if '"Class"="Display"' not in body or (int(m.group(1), 16), int(m.group(2), 16)) == NVIDIA_GPU:
+            continue   # not our own "nvidia" identity entry (register_nvidia_gpu)
         desc = re.search(r'"DeviceDesc"="([^"]*)"', body)
         return int(m.group(1), 16), int(m.group(2), 16), (desc.group(1) if desc else "Apple GPU")
     return None
@@ -433,6 +502,9 @@ def wine_env(cfg, game=None, extra=None):
         env["ROSETTA_ADVERTISE_AVX"] = "1"
     if not g.get("steam_overlay", cfg.get("steam_overlay", True)):
         env["WINEDLLOVERRIDES"] += ";gameoverlayrenderer64=d;gameoverlayrenderer=d"   # Steam can't inject its overlay
+    vcrun = native_vcrun_dlls(cfg, game)
+    if vcrun:
+        env["WINEDLLOVERRIDES"] += ";" + ",".join(vcrun) + "=n,b"   # Microsoft's own copies, where a game insists on them
     overlays = []
     if renderer == "dxmt":
         overlays = [os.path.join(ENGINE_RENDERERS, "dxmt", "wine")]
@@ -449,12 +521,18 @@ def wine_env(cfg, game=None, extra=None):
             env["WINEDLLOVERRIDES"] += ";d3d12=b;d3d12_d3dmetal=b"
             for fixes in GAME_FIXES.values():
                 env.update(fixes)
-        if g.get("d3dmetal_identity", cfg.get("d3dmetal_identity", "apple")) == "apple":
+        ident = d3dmetal_identity(cfg, game)
+        if ident in ("apple", "nvidia"):
             gpu = registered_gpu()
             if gpu:
                 env["D3DM_VENDOR_ID"] = "0x%04x" % gpu[0]
                 env["D3DM_DEVICE_ID"] = "0x%04x" % gpu[1]
                 env["D3DM_DEVICE_DESCRIPTION"] = gpu[2]
+        if ident == "nvidia":   # the game offers DLSS; D3DMetal runs it on MetalFX
+            ensure_nvngx_link()
+            env["D3DM_VENDOR_ID"] = "0x%04x" % NVIDIA_GPU[0]
+            env["D3DM_DEVICE_ID"] = "0x%04x" % NVIDIA_GPU[1]
+            env["D3DM_ENABLE_METALFX"] = "1"
     if overlays:
         env["WINEDLLPATH_PREPEND"] = ":".join(overlays)
     if renderer in ("dxmt", "d3dmetal"):
@@ -465,6 +543,43 @@ def wine_env(cfg, game=None, extra=None):
     if extra:
         env.update(extra)
     return env
+
+
+# Visual C++ 2015-2022 runtime. Steam installs Microsoft's redistributable into the prefix, but this engine
+# still loads Wine's own builds of these DLLs, and those carry no version number. Unreal Engine's start-up
+# program (<Game>.exe -> BootstrapPackagedGame) reads the version of system32\msvcp140_2.dll and refuses to
+# start the game without one ("The following component(s) are required to run this program: Microsoft Visual
+# C++ 2015-2022 Redistributable"; found with Hellraiser: Revival Demo, 2026-11-14). For a game whose files
+# contain that check (scan_game_binaries: "vcredist_check"), or with `layover game <game> native_vcrun on`,
+# the Microsoft copies are loaded instead, as a complete set so the runtime is never half Wine, half Microsoft.
+VCRUN_DLLS = ("concrt140", "msvcp140", "msvcp140_1", "msvcp140_2", "msvcp140_atomic_wait", "msvcp140_codecvt_ids",
+              "vcruntime140", "vcruntime140_1", "vcruntime140_threads")
+
+
+def is_wine_builtin(path):
+    """True for a DLL built by Wine (its DOS header carries a marker), False for a real Windows one, None if unreadable."""
+    try:
+        with open(path, "rb") as f:
+            return b"Wine builtin DLL" in f.read(0x80)
+    except OSError:
+        return None
+
+
+def native_vcrun_dlls(cfg, game=None):
+    """Names of the Visual C++ runtime DLLs to load from Microsoft's redistributable for this game ([] = Wine's own)."""
+    if not game:
+        return []
+    want = cfg["games"].get(str(game), {}).get("native_vcrun")
+    if want is None:
+        try:
+            g = next((x for x in all_games() if str(x["appid"]) == str(game) and x["where"] == "windows"), None)
+            want = bool(g and (local_scan(g) or {}).get("vcredist_check"))
+        except Exception:
+            want = False
+    if not want:
+        return []
+    sys32 = os.path.join(PREFIX, "drive_c", "windows", "system32")
+    return [d for d in VCRUN_DLLS if is_wine_builtin(os.path.join(sys32, d + ".dll")) is False]
 
 
 def wine(cfg, args, game=None, wait=True, log=None, extra_env=None, cwd=None):
@@ -518,6 +633,35 @@ def running_game_exes():
 def wineserver_kill(cfg):
     close_games(cfg)
     subprocess.run([WINESERVER, "-k"], env=wine_env(cfg), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    kill_orphans()
+
+
+def kill_orphans(wait=5):
+    """Windows processes that outlived their wineserver cannot be reached by `wineserver -k` any more
+    (2026-12-04: a steam.exe left at 300 % CPU with no wineserver, so "quit Steam" and Flight mode did
+    nothing). Once no wineserver is left, force-quit whatever Windows process still runs. Returns the count."""
+    name = os.path.basename(WINESERVER)
+    for _ in range(wait * 2):
+        if run(["pgrep", "-x", name]).returncode != 0:
+            break
+        time.sleep(0.5)
+    else:
+        return 0    # a wineserver still runs: its processes are not orphans
+    n = 0
+    for line in sh(["ps", "-axww", "-o", "pid=,command="]).splitlines():
+        pid, _, cmd = line.strip().partition(" ")
+        cmd = cmd.strip()
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        if re.match(r"[A-Za-z]:\\", cmd) or cmd.startswith(PREFIX + "/"):
+            try:
+                os.kill(int(pid), 9)
+                n += 1
+            except OSError:
+                pass
+    if n:
+        time.sleep(1)
+    return n
 
 
 def reg_add(cfg, key, name, value, kind="REG_SZ"):
@@ -646,6 +790,10 @@ def launch_fingerprint(cfg, game=None):
     g = cfg["games"].get(str(game), {}) if game else {}
     env = dxmt_env(cfg, game)
     env.update({k: str(v) for k, v in (g.get("env") or {}).items()})
+    if native_vcrun_dlls(cfg, game):
+        env["LAYOVER_NATIVE_VCRUN"] = "1"   # not a real variable: makes Steam restart when a game needs Microsoft's runtime
+    if resolve_renderer(cfg, game) == "d3dmetal" and d3dmetal_identity(cfg, game) != cfg.get("d3dmetal_identity", "apple"):
+        env["LAYOVER_D3DMETAL_IDENTITY"] = d3dmetal_identity(cfg, game)   # same: the GPU identity is in Steam's environment
     return {"renderer": resolve_renderer(cfg, game), "retina": effective_retina(cfg, game), "env": env}
 
 
@@ -1939,6 +2087,9 @@ ANTICHEAT_MARKERS = {   # folder / file names (lowercase) -> product; kernel-lev
 ANTICHEAT_WORDS = ("Easy Anti-Cheat", "EasyAntiCheat", "BattlEye", "Vanguard", "Ricochet", "nProtect", "GameGuard", "XIGNCODE", "PunkBuster")
 EXE_NEEDLES = {"d3d12": b"d3d12.dll", "d3d11": b"d3d11.dll", "d3d10": b"d3d10.dll", "d3d9": b"d3d9.dll",
                "vulkan": b"vulkan-1.dll", "opengl": b"opengl32.dll", "dotnet": b"mscoree.dll"}
+# UTF-16 "vc_redist." in an executable: it checks for (and offers to install) the Visual C++ runtime itself
+VCREDIST_NEEDLE = "vc_redist.".encode("utf-16le")
+SCAN_VERSION = 2   # raise when scan_game_binaries learns something new: cached scans are redone
 DECK_NAMES = {1: "Unsupported", 2: "Playable", 3: "Verified"}
 
 
@@ -1959,9 +2110,9 @@ def scan_game_binaries(game):
     if not root:
         return None
     hits = {k: False for k in EXE_NEEDLES}
-    hits.update({"anticheat": set(), "launcher_exes": [], "exes": 0})
+    hits.update({"anticheat": set(), "launcher_exes": [], "exes": 0, "vcredist_check": False, "v": SCAN_VERSION})
     for dirpath, dirs, files in os.walk(root):
-        if dirpath[len(root):].count(os.sep) > 2:
+        if dirpath[len(root):].count(os.sep) > 3:   # 3: Unreal keeps the real executable in <Project>/Binaries/Win64
             dirs[:] = []
             continue
         for d in dirs:
@@ -1983,7 +2134,10 @@ def scan_game_binaries(game):
                 hits["launcher_exes"].append(fn)
             fp = os.path.join(dirpath, fn)
             try:
-                if os.path.getsize(fp) < 512 * 1024:
+                if os.path.getsize(fp) < 512 * 1024:   # too small to be the game: only look for the runtime check
+                    with open(fp, "rb") as f:
+                        if VCREDIST_NEEDLE in f.read().lower():
+                            hits["vcredist_check"] = True
                     continue
                 with open(fp, "rb") as f:
                     tail = b""
@@ -2025,7 +2179,7 @@ def local_scan(game, refresh=False):
     """scan_game_binaries() once per build of the game, remembered in the compat cache."""
     cache = read_compat_cache(game["appid"])
     build = game.get("buildid") or ""
-    if not refresh and cache.get("local") is not None and cache.get("local_buildid") == build:
+    if not refresh and cache.get("local") is not None and cache.get("local_buildid") == build and cache["local"].get("v") == SCAN_VERSION:
         return cache["local"]
     local = scan_game_binaries(game)
     if local is not None:
@@ -2225,6 +2379,7 @@ PROFILES = {
     "2651280": {   # Marvel's Spider-Man 2 (DirectX 12 -> D3DMetal + Layover's d3d12 shim; see HANDOFF.md)
         "settings": {"fps_cap": 60},
         "notes": [
+            "DLSS instead of FSR: `layover game 2651280 d3dmetal_identity nvidia`, then pick DLSS in the game's Display settings; D3DMetal runs it on Apple's MetalFX upscaler (2026-12-22, not yet compared with FSR for frame rate).",
             "In the game: resolution 1728x1117, FSR Quality, Medium shadows, VSync off (the 60 fps cap comes from Layover). Measured 2026-11-13 in a rainy fight: 47 fps; with 2992x1934 FSR Quality + Ultra shadows that part of the game played at 23-33.",
             "About 14 ms of GPU time per frame does not depend on resolution on this Mac, so a higher output resolution costs frame rate fast: 2624x1640 FSR Performance = 41 fps, 2992x1934 FSR Performance = 34 fps in that fight. XeSS does not render under D3DMetal; no upscaling is the slowest of all.",
             "The first run of every area is slower while D3DMetal compiles shaders; it smooths out on the second visit.",
@@ -2232,6 +2387,8 @@ PROFILES = {
             "A game update changes the executable: the shim turns its patches off until it is updated for the new build (HANDOFF.md).",
         ],
         "checks": ["sm2_shaders"],
+        # whole-Mac watts on battery by frame cap, with the battery graphics profile (measured 2026-11-12)
+        "battery_watts": {40: 59, 30: 46},
         # A launch on battery: FSR Performance instead of the user's upscale quality and Medium shadows, so the GPU
         # finishes a frame well inside the battery cap's budget and idles for the rest of it (the power saving).
         # The user's own values come back at the first launch on the charger (apply_power_profile).
@@ -2246,6 +2403,9 @@ PROFILES = {
                          # 0: the game's own vsync stacked on DXMT's limiter gave HALF the cap (measured 2026-11-13 with the
                          # Metal HUD log: cap 60 -> 33.3 ms frames, cap 40 -> 50 ms; with 0 -> 16.7 ms at cap 60)
                          "iPresentInterval": "0"}}],
+        # whole-Mac watts by frame cap at the Diamond City gate, screen at half brightness (measured 2026-12-04;
+        # Medium shadows + no reflections + no ambient occlusion saved under 1 W, so there is no battery profile)
+        "battery_watts": {60: 62, 40: 38, 30: 35},
         "max_fps": 60,   # vsync is off above, so DXMT's limiter is the only brake: never launch uncapped or above 60
         "launcher": {"exe": "Fallout4Launcher.exe", "note": "Layover clicks PLAY in the launcher window for you",
                      "class": "#32770", "title": "Fallout 4", "click": [697, 50]},
@@ -2254,6 +2414,21 @@ PROFILES = {
             "If it is still laggy: launcher Options -> High preset (keep the resolution), then Medium shadows.",
             "The Creation Engine's physics need 60 fps or less; Layover keeps the cap at 60 or below for this game.",
             "The game's own vsync is off on purpose (it halved the frame rate together with the frame cap).",
+        ],
+    },
+    "5184670": {   # Clive Barker's Hellraiser: Revival Demo (Unreal Engine 5, DirectX 12 -> D3DMetal)
+        # Measured 2026-11-14 in the first cutscene at the full panel (3456x2234, Quality preset, upscaler at 77%):
+        # 23 fps with the GPU as the limit (the shim's fence waits sat in the 16-64 ms bucket every frame).
+        # Retina off: the game sees a 1728x1117 display, a quarter of the pixels.
+        "settings": {"retina": False, "fps_cap": 60},
+        "ini": [{"file": "LocalAppData/Hellraiser_Demo/Saved/Config/Windows/GameUserSettings.ini",
+                 "section": "/Script/Project.InfernoUserSettings",
+                 "set": {"ResolutionSizeX": "1728", "ResolutionSizeY": "1117",
+                         "LastUserConfirmedResolutionSizeX": "1728", "LastUserConfirmedResolutionSizeY": "1117"}}],
+        "notes": [
+            "Runs at 1728x1117 (Retina off): at the full 3456x2234 panel the first cutscene played at 23 fps.",
+            "Still not smooth: Settings -> Graphics -> upscaler quality one step down, then the Medium preset.",
+            "The first pass through each area hitches while D3DMetal compiles shaders; the second pass is smoother.",
         ],
     },
     "exe:*launcher*.exe": {
@@ -2310,6 +2485,8 @@ def profile_ini_path(spec, game=None):
     if spec.startswith("installdir:"):
         root = game_root(game) if game else None
         return os.path.join(root, spec[len("installdir:"):]) if root else None
+    if spec.startswith("LocalAppData/"):   # C:\users\<you>\AppData\Local (Unreal Engine games keep Saved/Config there)
+        return os.path.join(os.path.dirname(prefix_documents()), "AppData", "Local", spec[len("LocalAppData/"):])
     return os.path.join(PREFIX, "drive_c", spec)
 
 
@@ -2832,6 +3009,7 @@ def cmd_play(args):
         cap = effective_fps_cap(cfg, g["appid"], True)
         info("on battery: " + (f"{cap} fps cap" if cap else "no cap set") + " (layover config battery_saver off to play at full power)")
     renderer = resolve_renderer(cfg, g["appid"])
+    nvidia = renderer == "d3dmetal" and d3dmetal_identity(cfg, g["appid"]) == "nvidia"
     restart = None
     fp = launch_fingerprint(cfg, g["appid"])
     state = running_state()
@@ -2856,6 +3034,8 @@ def cmd_play(args):
         if pp:
             info("game graphics: battery profile applied" if pp == "battery" else "game graphics: your own settings are back (on the charger)")
         wait_for_steam_logon()
+        if nvidia:
+            register_nvidia_gpu(cfg)
         if steam_launch_prompt(g["appid"]):
             warn("Steam is still showing a dialog from the last launch of this game; answer it in Steam's window")
             wine(cfg, ["start", "steam://open/main"], wait=False)
@@ -2876,6 +3056,13 @@ def cmd_play(args):
         if pp:
             info("game graphics: battery profile applied" if pp == "battery" else "game graphics: your own settings are back (on the charger)")
         log = launch_steam(cfg, game=g["appid"], offline=offline)
+        if nvidia:   # once the prefix has booted (Wine rebuilds its display entries then) and before Steam starts the game
+            for _ in range(30):
+                if steam_running():
+                    break
+                time.sleep(1)
+            time.sleep(4)
+            register_nvidia_gpu(cfg)
         spawn_watch(g["appid"], g["name"])
         ok(f"starting Steam → {g['name']} ({renderer}); log: {log}")
         emit({"ok": True, "appid": g["appid"], "renderer": renderer, "restarted_steam": bool(restart), "started_steam": True})
@@ -3181,8 +3368,15 @@ def cmd_flight(args):
     pct, state = battery()
     if pct is not None:
         (ok if pct >= 80 else warn)(f"MacBook battery {pct}% ({state})")
-        info("measured 2026-10-24: Spider-Man 2 at a 60 fps cap used 46% of the battery in 56 min, about 2 h per charge;"
-             " a 30 fps cap (layover game <game> fps_cap 30) and lower screen brightness stretch that")
+        wh = battery_wh()
+        for g in win:
+            watts = (PROFILES.get(str(g["appid"])) or {}).get("battery_watts")
+            cap = effective_fps_cap(cfg, g["appid"], battery=True)
+            if wh and watts and cap in watts:
+                info(f"{g['name']}: about {wh / watts[cap]:.1f} h on a full charge at the {cap} fps battery cap"
+                     f" ({watts[cap]} W measured; this battery holds {wh:.0f} Wh)")
+        info("a dimmer screen and fewer background apps stretch that; a seat outlet that delivers less than the game"
+             " draws still slows the drain")
     fd = free_disk()
     (ok if fd > 10 << 30 else warn)(f"free disk {human(fd)}")
 
@@ -3195,6 +3389,9 @@ def cmd_flight(args):
     apps = big_apps()
     if apps:
         info("big background apps: " + ", ".join(f"{n} {mb / 1024:.1f} GB" if mb >= 1024 else f"{n} {mb} MB" for mb, n in apps))
+    busy = busy_apps()
+    if busy:
+        warn("busy in the background: " + ", ".join(f"{n} {c}% CPU" for c, n in busy) + " — quit before playing on battery (each busy core costs play time)")
     if low_power_mode():
         warn("Low Power Mode is on (System Settings → Battery) — it caps the GPU; turn it off for playing")
     else:
@@ -3493,6 +3690,27 @@ def big_apps(min_mb=400, limit=8):
             continue
         apps[name] = apps.get(name, 0) + mb
     return sorted(((mb, n) for n, mb in apps.items() if mb >= min_mb), reverse=True)[:limit]
+
+
+def busy_apps(min_cpu=30, limit=5):
+    """[(% of one core, name)] of apps that keep a CPU core busy in the background: on battery that is play time."""
+    apps = {}
+    for line in sh(["ps", "-axo", "%cpu=,comm="]).splitlines():
+        parts = line.strip().split(None, 1)
+        try:
+            cpu = float(parts[0].replace(",", "."))
+        except (ValueError, IndexError):
+            continue
+        if len(parts) != 2:
+            continue
+        cmd = parts[1]
+        m = re.search(r"/([^/]+)\.app/", cmd)
+        name = m.group(1) if m else os.path.basename(cmd)
+        if name.lower() in ("kernel_task", "windowserver", "python3", "wine", "wine64-preloader", "wineserver", "ps", "top") \
+                or name.startswith("Layover") or re.match(r"[A-Za-z]:\\", cmd):
+            continue
+        apps[name] = apps.get(name, 0) + cpu
+    return sorted(((round(c), n) for n, c in apps.items() if c >= min_cpu), reverse=True)[:limit]
 
 
 def stall_capture(pid, name, fps, reason):
@@ -4562,7 +4780,7 @@ def main(argv=None):
     s.add_argument("renderer", nargs="?", choices=RENDERER_CHOICES)
     s.set_defaults(fn=lambda a: cmd_renderer(a) if (a.game is None or a.renderer) else die("usage: layover renderer <game|default> <dxmt|wined3d|d3dmetal>"))
 
-    s = sub.add_parser("game", help="show or change one game's overrides (renderer, fps_cap, retina, metalfx, metal_hud, msync, steam_overlay, advertise_avx, d3dmetal_identity, env)")
+    s = sub.add_parser("game", help="show or change one game's overrides (renderer, fps_cap, retina, metalfx, metal_hud, msync, steam_overlay, advertise_avx, d3dmetal_identity, native_vcrun, env)")
     s.add_argument("game", help="game name/AppID (installed or just owned)")
     s.add_argument("key", nargs="?")
     s.add_argument("value", nargs="?", help="'default' removes the override; env takes KEY=VALUE pairs (KEY= removes)")

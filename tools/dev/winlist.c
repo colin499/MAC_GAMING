@@ -1,7 +1,9 @@
 #include <windows.h>
 #include <stdio.h>
 static BOOL CALLBACK child(HWND h, LPARAM lp) {
-    char cls[64], txt[512]; GetClassNameA(h, cls, sizeof cls); GetWindowTextA(h, txt, sizeof txt);
+    char cls[64], txt[2048]; DWORD_PTR n = 0; GetClassNameA(h, cls, sizeof cls); txt[0] = 0;
+    /* WM_GETTEXT, not GetWindowText: that one never returns another process's control text (message-box bodies) */
+    SendMessageTimeoutA(h, WM_GETTEXT, sizeof txt, (LPARAM)txt, SMTO_ABORTIFHUNG, 1000, &n);
     printf("    child %p class='%s' text='%s'\n", (void *)h, cls, txt); return TRUE;
 }
 static BOOL CALLBACK top(HWND h, LPARAM lp) {

@@ -66,7 +66,7 @@ final class Backend {
             p.arguments = [script] + args
             var env = ProcessInfo.processInfo.environment
             env["PYTHONIOENCODING"] = "utf-8"
-            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
             p.environment = env
             let out = Pipe(), err = Pipe()
             p.standardOutput = out; p.standardError = err; p.standardInput = FileHandle.nullDevice

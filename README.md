@@ -81,8 +81,10 @@ online (that caches the license, config and shaders). So, while you still have W
 The machine checks come from the 2026-10-24 session (Spider-Man 2 fell from 60 to 2 fps in one second during a
 cinematic): the Mac had been up 48 days and background apps (Zoom, Chrome, WhatsApp, Spotify, Claude...) had
 28 of the 48 GB before the game started. Restart the Mac the day of the flight and quit what the checklist
-lists. Battery, measured that night: 46 % in 56 minutes at a 60 fps cap, so about 2 hours per charge;
-`./layover game 2651280 fps_cap 30` roughly halves the GPU work if you need more.
+lists. Battery (the checklist prints the hours for your battery as it is today): Spider-Man 2 draws about
+59 W at the 40 fps battery cap and 46 W at 30 (`./layover config battery_fps_cap 30`), Fallout 4 about 38 W at 40
+and 62 W at 60, with the screen at half brightness. On an 88 Wh charge that is about 1.5 h, 1.9 h and 2.3 h.
+An app that keeps a CPU core busy in the background costs play time; the checklist names those too.
 
 `flight --go` closes Steam if it is open, flips the saved *WantsOfflineMode* flag for
 both Windows Steam and native Mac Steam, and starts Windows Steam offline.
@@ -112,7 +114,7 @@ in Offline Mode* button when it starts; that works too as long as the login is r
 ```bash
 ./layover renderer                        # show the choices and per-game settings
 ./layover renderer default auto           # auto | dxmt | d3dmetal | wined3d
-./layover config d3dmetal_identity apple  # apple (default) | amd: what D3DMetal calls the GPU
+./layover config d3dmetal_identity apple  # apple (default) | amd | nvidia: what D3DMetal calls the GPU
 ./layover renderer "cyberpunk" wined3d    # force one game (Steam restarts if needed)
 ```
 
@@ -129,6 +131,15 @@ the DXGI adapter against the registry's display-adapter driver entry and otherwi
 "No installed graphics card has been detected"; the Apple identity makes that lookup succeed.
 `./layover config d3dmetal_identity amd` restores the AMD identity for games that insist on a
 known desktop vendor (Layover's AGS replacement then stands in for AMD's driver library).
+
+**DLSS on MetalFX.** `./layover game "spider-man 2" d3dmetal_identity nvidia` reports the GPU as an NVIDIA card
+and sets `D3DM_ENABLE_METALFX=1`, so the game offers DLSS and D3DMetal runs it on Apple's MetalFX temporal
+upscaler instead of FSR. Two things Layover does for this identity: it links `renderers/d3dmetal/external/wine`
+to `../wine` (this Wine build checks `nvngx.dll`'s signature at CrossOver's path; without the link DLSS start-up
+fails with `NVSDK_NGX_Result_FAIL_FeatureNotSupported`), and at every launch it writes an NVIDIA display-adapter
+driver entry into the prefix registry (Wine drops it at each boot; without it Spider-Man 2 shows "No installed
+graphics card" and an old-driver warning). In Spider-Man 2 the upscaler is the registry value `UpscaleMethod`
+(2 = DLSS, 3 = FSR) or Display settings in the game. `d3dmetal_identity default` goes back to FSR.
 
 Other settings (`./layover config`): `msync` (faster sync, on), `metal_hud` (FPS overlay), `fps_cap`
 (see "Heat" below), `advertise_avx` (some engines refuse to start without it, on), `retina` (see below),

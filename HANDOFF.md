@@ -1,5 +1,66 @@
 # Handoff notes (2026-11-13 evening: Spider-Man 2 freeze + frame-rate study; 2026-11-13: Spider-Man 2 flat ground fixed; 2026-11-12: battery saver + shader swap; 2026-11-01: library app + generic backend; 2026-10-31: symbiote stall root cause + pool fix)
 
+
+## DLSS on MetalFX for Spider-Man 2 (2026-12-22): works, the user has not judged the picture yet
+
+The user asked for better graphics. Done: the game runs DLSS through D3DMetal 3.0's NGX layer (MetalFX temporal
+upscaler) instead of FSR, and Texture Quality / Filtering are at Very High / 16x (registry `TextureQuality` 3,
+`TextureFiltering` 4; `UpscaleMethod` 2 = DLSS, 3 = FSR, 4 = XeSS). Game log with it on: "Upscale method: DLSS",
+"Anti aliasing: DLAA", `DLSS init, code = 0x00000001`.
+
+What it took (all in `layover`, per-game `d3dmetal_identity nvidia`, set for 2651280 in config.json):
+* The game only starts NGX when the DXGI vendor is 0x10DE: `D3DM_VENDOR_ID=0x10de`, `D3DM_DEVICE_ID=0x2684`,
+  `D3DM_ENABLE_METALFX=1` (the last one makes D3DMetal set up nvngx/nvapi64).
+* DLSS init then failed with `NVSDK_NGX_Result_FAIL_FeatureNotSupported`. Cause (WINEDEBUG=+file,+wintrust): NVIDIA's
+  SDK in the game verifies nvngx.dll's signature; this Wine's kernelbase redirects that open to
+  `$CX_D3DMETALPATH/wine/x86_64-windows/nvngx.dll` (`redirect_nvngx_to_d3dmetal`), which is CrossOver's layout. Ours
+  has `wine/` beside `external/`, so the redirect missed and the 1 KB system32 stub was checked. Fix:
+  `ensure_nvngx_link()` makes `renderers/d3dmetal/external/wine -> ../wine`.
+* With the NVIDIA vendor the "GPU Driver Info" step found no matching adapter ("No installed graphics card" plus an
+  old-driver warning, minimum 566.36). `register_nvidia_gpu()` imports Enum\PCI\VEN_10DE&DEV_2684... and
+  Control\Class\{4D36E968-...}\0007 (DriverVersion 32.0.15.7283) at every `layover play`, after the prefix has
+  booted: Wine deletes foreign display entries under Enum\PCI and the Class key at each boot, and the game does not
+  look at other enumerators (an Enum\LAYOVER entry was ignored).
+* The identity is part of the launch fingerprint (`LAYOVER_D3DMETAL_IDENTITY`), so Steam restarts when it changes.
+
+Measured only once, on battery, cap lifted, 2056x1285 DLSS Performance (1028x643 internal), in the city at the
+autosave: 74 fps mean (64-85), GPU 86%, one 828 ms fence wait at the start. NOT compared with FSR: both FSR runs
+of bench.sh stayed in the main menu (the posted Enter did not reach the game; the menu scene gave 47-50 fps, which
+says nothing). On macOS 27 bench.sh's Continue press is unreliable; look at the SHOT picture before trusting a
+RESULT line. In the DLSS frame grab the player's suit was light gray with cyan lines; not checked whether that is
+the user's suit or missing textures: ask the user.
+Not tried: ray tracing (D3DM_SUPPORT_DXR; the game already logs "Ray Tracing Tier 1.1 support detected"), D3DMetal
+4.0b2 (present but unused in renderers/d3dmetal4), a post-processing pass in the shim.
+Saves before the tests: `~/Library/Application Support/Layover/backups/sm2-saves-2026-12-22-before-dlss-test`.
+
+## Pre-flight pass (2026-12-04): Flight mode switch fixed, Fallout 4 measured in play
+
+* **Flight mode switch snapped back (two causes, both fixed in `layover`).** (1) Layover.app starts the script
+  with PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin, so `system_profiler` (in /usr/sbin) was not found
+  and `flight --set-offline` died in the controller check before the offline step. The script now appends
+  /usr/sbin and /sbin to PATH itself (Backend.swift has them too, effective at the next app build; the app was
+  NOT rebuilt). (2) A steam.exe had outlived its wineserver (300% CPU, parent 1), so `wineserver -k` could not
+  reach it and flight waited its 30 s while the app's refresh flipped the switch back. `wineserver_kill()` now
+  calls `kill_orphans()`: once no wineserver is left, SIGKILL every process whose command is a Windows path or
+  lives in the prefix. Why Steam was orphaned is not known (the user had turned Wi-Fi off with Steam online).
+* **Fallout 4 in play (first measurement outside the menu), Steam in offline mode.** Metal HUD log, charger:
+  60.0 fps locked, every frame 16.7 ms, GPU 7-10 ms per frame in the Concord museum, on its roof and at the
+  Diamond City gate (`coc DiamondCityExt`), game CPU 180-280%. Battery launch: 40.0 fps, 25.0 ms frames.
+  Whole-Mac power at the gate (ioreg AppleSmartBattery PowerTelemetryData.SystemLoad, works on the charger;
+  idle desktop was 20 W with Monk.app at 86-103% CPU): cap 60 = 62 W, cap 40 = 38 W, cap 30 = 35 W. Medium
+  shadows (1024 / 8000) + SSR off + SAO off at cap 40 = 37 W, GPU ms unchanged: no battery profile, settings
+  stay. Not measured: a fight, and the view over downtown (the test could not turn the camera).
+* **Driving Fallout 4 without a controller or screen capture:** with `bGamepadEnable=1` the menus ignore the
+  keyboard; set it to 0 for a test (and back). sendkey.exe `--focus Fallout4`: ENTER, ENTER = Continue +
+  confirm, `0xC0` = console (not at the main menu), `0x2C` = PrintScreen -> ScreenShotN.png in the game folder
+  (the only way to see a DXMT game; `layover shot` is D3D12 only), F9 = quickload. Mouse look is not possible.
+  Saves and INIs of before the test: backups/fo4-2026-12-04_1925 (nothing was changed in the end; the HUD env
+  that had been left on games.377160 since 2026-11-13 was removed, so the Metal HUD no longer shows).
+* `layover flight` now prints hours per charge per game (PROFILES[..]["battery_watts"] / `battery_wh()`) and
+  warns about apps at 30%+ CPU (`busy_apps()`).
+* Spider-Man 2, the user's offline rehearsal 19:01-19:16: 41-50 fps on the charger, 40 on battery, shim log
+  clean (pool fix on, shader swap failed 0, no FREEZE).
+
 ## Spider-Man 2 hard freeze + lag (2026-11-13 20:18; freeze cause NOT found, lag = resolution, see the table)
 
 User: "it just froze" (sound kept playing), and "a little laggy" before that.
@@ -602,6 +663,28 @@ plays on the pad). Close a test run cleanly with `wine taskkill /IM Spider-Man2.
 of interest (winedbg `info threads`): main 0x8b0, "Render Thread", "Coherent Thread" (Gameface HTML
 UI = menus), "File Video Stream" x4 (Bink), "Pipeline creation thread" x6.
 
+
+## 2026-11-14: Unreal Engine 5 games start (Hellraiser: Revival Demo, AppID 5184670)
+
+Two start-up blockers, both general to UE5 games, both fixed in Layover:
+
+1. **"Microsoft Visual C++ 2015-2022 Redistributable ... required"** from `<Game>.exe` (UE's
+   BootstrapPackagedGame). It reads the version resource of `system32\msvcp140_2.dll`; this engine maps
+   Wine's builtin (no version resource) even though Microsoft's 14.51 files are on disk. Fix:
+   `scan_game_binaries` flags the check (`vcredist_check`, UTF-16 "vc_redist." in a small exe; the scan now
+   walks 3 levels so `<Project>/Binaries/Win64` is seen and DX12 is detected) and `wine_env` adds
+   `<VCRUN_DLLS>=n,b` for that game. Manual switch: `layover game <game> native_vcrun on|off`.
+2. **"DirectX 12 is not supported on your system"** under D3DMetal. The game delay-loads d3d12.dll **by
+   ordinal** (#101 = D3D12CreateDevice); our shim's exports had no ordinals. `shims/d3d12shim/d3d12.def`
+   now carries Windows' ordinals 100-110. Found with a filtered relay trace
+   (HKCU\Software\Wine\Debug RelayInclude/RelayFromInclude + WINEDEBUG=+relay; values removed again).
+
+State: the demo reaches its EULA screen at 3456x2234, ~46 fps while shaders compile, no failed pipelines.
+Gameplay itself is untested. Spider-Man 2 was not relaunched after the shim's export change.
+First cutscene at 3456x2234 (Quality preset, upscaler 77%): 23 fps, GPU-bound (fence waits in the 16-64 ms
+bucket every frame). A profile for 5184670 was added (retina off -> 1728x1117, fps_cap 60, GameUserSettings.ini
+resolution; new `LocalAppData/` INI path prefix). NOT yet measured: it applies at the next `layover play`.
+`tools/dev/winlist.c` now reads other processes' control text (message-box bodies) with WM_GETTEXT.
 
 ## START HERE: where things stand on 2026-10-09
 
