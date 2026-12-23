@@ -2,6 +2,7 @@ import AppKit
 
 protocol GameTileDelegate: AnyObject {
     func tilePrimaryAction(_ game: Game)
+    func tileRemove(_ game: Game)
     func tileHovered(_ game: Game?)
 }
 
@@ -60,12 +61,14 @@ final class GameTileView: NSView {
     private let progress = ProgressBarView()
     private let overlay = NSView()
     private let button = NSButton(title: "", target: nil, action: nil)
+    private let removeButton = NSButton(title: "", target: nil, action: nil)   // installed games: remove from this Mac (Install brings it back)
     private var tracking: NSTrackingArea?
     private(set) var game: Game?
     weak var delegate: GameTileDelegate?
     var selected = false { didSet { needsDisplay = true } }
     private var hovered = false { didSet { overlay.isHidden = !hovered || !canAct; needsDisplay = true } }
     private var canAct = false
+    private var canRemove = false
 
     override var isFlipped: Bool { true }
 
@@ -96,6 +99,13 @@ final class GameTileView: NSView {
         button.target = self; button.action = #selector(primary)
         button.frame = NSRect(x: 25, y: Theme.tileCoverHeight - 52, width: 100, height: 32)
         overlay.addSubview(button)
+        removeButton.bezelStyle = .rounded
+        removeButton.image = NSImage(systemSymbolName: "trash", accessibilityDescription: "Remove from this Mac")
+        removeButton.imagePosition = .imageOnly
+        removeButton.toolTip = "Remove from this Mac (frees the disk space; Install downloads it again)"
+        removeButton.target = self; removeButton.action = #selector(removeTapped)
+        removeButton.frame = NSRect(x: Theme.tileWidth - 44, y: Theme.tileCoverHeight - 52, width: 36, height: 32)
+        overlay.addSubview(removeButton)
         addSubview(overlay)
 
         badge.frame = NSRect(x: 6, y: 6, width: 10, height: 18)
@@ -169,6 +179,10 @@ final class GameTileView: NSView {
         case .downloading, .running: button.title = ""; canAct = false
         }
         button.isEnabled = canAct
+        canRemove = game.installed && !game.isMac && !game.downloading && !game.isRunning && pending == nil
+        removeButton.isHidden = !canRemove
+        button.frame.origin.x = canRemove ? 8 : 25      // make room for the remove button next to Play
+        button.frame.size.width = canRemove ? 94 : 100
         overlay.isHidden = !hovered || !canAct
         setAccessibilityLabel("\(game.name), \(badge.text)")
         toolTip = game.name
@@ -182,6 +196,24 @@ final class GameTileView: NSView {
     @objc private func primary() {
         guard let g = game, canAct else { return }
         delegate?.tilePrimaryAction(g)
+    }
+
+    @objc private func removeTapped() {
+        guard let g = game, canRemove else { return }
+        delegate?.tileRemove(g)
+    }
+
+    /// Right-click on a tile: the same actions as the buttons, by name.
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard game != nil else { return nil }
+        let m = NSMenu()
+        if canAct, !button.title.isEmpty {
+            let i = m.addItem(withTitle: button.title, action: #selector(primary), keyEquivalent: ""); i.target = self
+        }
+        if canRemove {
+            let i = m.addItem(withTitle: "Remove from this Mac…", action: #selector(removeTapped), keyEquivalent: ""); i.target = self
+        }
+        return m.items.isEmpty ? nil : m
     }
 
     override func updateTrackingAreas() {

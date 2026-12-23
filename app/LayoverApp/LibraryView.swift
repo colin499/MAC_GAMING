@@ -319,6 +319,7 @@ final class LibraryViewController: NSViewController, NSCollectionViewDataSource,
     // MARK: actions
 
     func tilePrimaryAction(_ game: Game) { primary(game) }
+    func tileRemove(_ game: Game) { confirmRemove(game) }
     func tileHovered(_ game: Game?) { gauge.highlight = game.map { $0.installed ? $0.size : ($0.bytes_to_download ?? 0) } ?? 0 }
 
     func select(appid: String) {
@@ -344,7 +345,7 @@ final class LibraryViewController: NSViewController, NSCollectionViewDataSource,
         guard g.installed, !g.isMac, let w = view.window else { return }
         let a = NSAlert()
         a.messageText = "Remove \(g.name) from this Mac?"
-        a.informativeText = "Frees \(Format.size(g.size)). Steam will ask you to confirm in its window. Saves kept in Steam Cloud stay there."
+        a.informativeText = "Frees \(Format.size(g.size)). Steam will ask you to confirm in its window. Saves kept in Steam Cloud stay there. To get it back, press Install on its tile: Steam downloads it again."
         a.alertStyle = .warning
         let remove = a.addButton(withTitle: "Remove")
         remove.hasDestructiveAction = true
