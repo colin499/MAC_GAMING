@@ -38,8 +38,8 @@ Still not run since the split: actual play past the launcher, `watch`'s long loo
   tripled (0.5 -> 1.5 ms); the game was closed at 17:26:59. No STALL line, no thermal warning in the log.
   Reading (a correlation, not proven): the power source during that session gave roughly 35 W less than the
   Mac drew, and macOS slowed the machine near empty. Afterwards the Mac was on the 140 W Apple adapter and
-  charging at ~106 W, and pmset's log shows plug events 17:45-17:52. Which charger/cable was in use during
-  play is a question for the user. Added: the watchdog logs `power: battery fell from X% to Y% on the charger`
+  charging at ~106 W, and pmset's log shows plug events 17:45-17:52. The user confirmed afterwards: it was
+  not their normal charger during that session. Added: the watchdog logs `power: battery fell from X% to Y% on the charger`
   and posts one notification when the level has dropped 5 points while plugged in (watchdog.adapter_watts()).
   Separately: 36-48 fps in fights at 2056x1285 DLSS Quality is the normal cost of that resolution (see the
   frame-rate table below); DLSS Performance or 1728x1117 brings fights back up.
