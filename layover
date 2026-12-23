@@ -10,11 +10,11 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from layoverlib import core, wineenv, steamdata, compatcheck, gameprofiles, shaderfix, watchdog, commands, macapp, startcheck, cli   # noqa: E402
+from layoverlib import core, pepatch, wineenv, steamdata, compatcheck, gameprofiles, shaderfix, watchdog, commands, macapp, startcheck, cli   # noqa: E402
 
 # Every name is also reachable here (layover.load_config, layover.wine, ...): the scripts in tools/dev
 # load this file as a module and call into it.
-for _m in (core, wineenv, steamdata, compatcheck, gameprofiles, shaderfix, watchdog, commands, macapp, startcheck, cli):
+for _m in (core, pepatch, wineenv, steamdata, compatcheck, gameprofiles, shaderfix, watchdog, commands, macapp, startcheck, cli):
     globals().update({_k: _v for _k, _v in vars(_m).items() if not _k.startswith("__")})
 del _m
 

@@ -1,6 +1,7 @@
 """Layover's code. The `layover` script next to this folder is the command; it loads these modules:
 
   core          constants, configuration, messages, downloads and facts about this Mac
+  pepatch       Adds missing function names to a Wine DLL (export aliases)
   wineenv       Wine: the environment a game runs in, the registry, the engine's assembly and the Steam web-helper wrapper
   steamdata     What Steam knows: its text and binary data files, the library, cover art and the compatibility cache
   compatcheck   Controller detection and the compatibility verdict for a game

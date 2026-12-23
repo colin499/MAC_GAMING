@@ -196,6 +196,8 @@ def launch_steam(cfg, game=None, offline=None, extra_args=None):
         wineenv.remove_webhelper_wrapper()
     wineenv.install_ags_shim()
     wineenv.install_d3d12_shim()
+    wineenv.install_dxmt_helpers(cfg)
+    wineenv.install_api_fills()
     wineenv.apply_retina(cfg, game)
     fp = wineenv.launch_fingerprint(cfg, game)
     if fp["retina"] and not any(a.startswith("-forcedesktopscaling") for a in args):
@@ -284,6 +286,7 @@ def cmd_play(args):
         return
     require_setup()
     gameprofiles.apply_profile_if_pending(cfg, g["appid"])
+    gameprofiles.force_dx12(g["appid"])
     if g["appid"] in shaderfix.SHADERFIX:
         seeded = shaderfix.shaderfix_seed(g["appid"], g)
         b, _, f = shaderfix.shaderfix_build(g["appid"])
@@ -316,6 +319,8 @@ def cmd_play(args):
             time.sleep(1)
     if core.steam_running():
         wineenv.install_d3d12_shim()
+        wineenv.install_dxmt_helpers(cfg)
+        wineenv.install_api_fills()
         wineenv.apply_retina(cfg, g["appid"])
         wineenv.write_shim_env(cfg, g["appid"])
         pp = gameprofiles.apply_power_profile(cfg, g["appid"], battery_now)
@@ -347,6 +352,15 @@ def cmd_play(args):
         core.emit({"ok": True, "appid": g["appid"], "renderer": renderer, "restarted_steam": bool(restart), "started_steam": True})
 
 
+def raise_steam_dialog(cfg, *titles, wait=90):
+    """Steam's Install / Uninstall confirmation often opens behind its main window (2026-12-23: the user pressed
+    Remove twice and never saw it). A small helper waits for a window with one of these titles and puts it on
+    top; it runs on its own so the command returns at once."""
+    exe = wineenv.tool_exe("raisewin")
+    if exe:
+        wineenv.wine(cfg, [exe, str(wait * 1000)] + list(titles), wait=False)
+
+
 def cmd_install(args):
     """Start a download through Steam (steam://install; Steam shows its install dialog, which needs a click)."""
     require_setup()
@@ -365,6 +379,7 @@ def cmd_install(args):
     else:
         launch_steam(cfg, extra_args=[url])
         started = True
+    raise_steam_dialog(cfg, "Install")
     core.ok(f"asked Steam to install app {appid}")
     core.info("Steam shows its install dialog (location, shortcuts): confirm it in Steam's window")
     core.emit({"ok": True, "appid": appid, "needs_user": True, "started_steam": started, "message": "Confirm the install in Steam's window"})
@@ -526,6 +541,7 @@ def cmd_remove(args):
     else:
         launch_steam(cfg, extra_args=[url])
         started = True
+    raise_steam_dialog(cfg, "Uninstall")
     core.ok(f"asked Steam to remove {g['name']} ({core.human(g['size'])})")
     core.info("Steam asks for confirmation in its window; saves in Steam Cloud are kept")
     core.emit({"ok": True, "appid": g["appid"], "name": g["name"], "size": g["size"], "needs_user": True, "started_steam": started,

@@ -5,10 +5,11 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import time
 
-from . import core
+from . import core, pepatch
 
 # --------------------------------------------------------------------------- wine plumbing
 D3DMETAL_IDENTITIES = ("apple", "amd", "nvidia")
@@ -661,6 +662,118 @@ def install_d3d12_shim(quiet=True):
     if not quiet:
         core.ok("d3d12 shim in place (in front of D3DMetal: Spider-Man 2 T-pose fix)")
     return True
+
+
+# Programs that draw their window with Direct2D while the game they start runs on D3DMetal. Wine's Direct2D
+# opens a Direct3D 10 device, D3DMetal's d3d11.dll has no D3D11CoreCreateDevice for it ("Call to unimplemented
+# function D3D11.DLL.D3D11CoreCreateDevice, aborting": the Rockstar Games Launcher died that way on 2026-12-23,
+# the game then says "Unable to launch game"), its device does not answer ID3D10Device and its swap chain has
+# no IDXGISurface, so Direct2D cannot run on D3DMetal at all. DXMT has all of it.
+# Such a program gets DXMT's dxgi/d3d11/d3d10core as native DLLs: copies without the "Wine builtin DLL" mark in
+# system32 (the launcher loads them from there; copies in its own folder were ignored) plus a per-program
+# "native" override. Every other program has no override, and Wine then prefers the builtin of that name,
+# which is the renderer's DLL from WINEDLLPATH_PREPEND as before; the game the launcher starts has another
+# exe name and keeps D3DMetal. Keyed by exe name (PlayRDR2.exe in the game's folder only starts Launcher.exe).
+DXMT_HELPERS = ("Launcher.exe",)
+DXMT_HELPER_DLLS = ("dxgi", "d3d11", "d3d10core")
+# Programs that must not find Direct3D at all. SocialClubHelper.exe (Chromium, Rockstar's sign-in page and
+# overlay) starts a GPU process that draws into the browser process's window; on the Mac driver that crashed
+# three times in a row in native code (null pointer, the window belongs to another process) before Chromium
+# fell back to software drawing, and by then the page load had timed out. With the DLLs "disabled" the GPU
+# process gives up at once and Chromium draws in software from the start, as Steam's own browser does with
+# -cef-disable-gpu.
+CEF_INPROC_PROGRAMS = {"SocialClubHelper.exe": ("Program Files", "Rockstar Games", "Social Club")}
+NO_D3D_PROGRAMS = {"SocialClubHelper.exe": ("d3d11", "d3d9", "d3d12"),
+                   # Same table, other reason: DLLs a program must not find. After sign-in Rockstar's Launcher.exe
+                   # loads nvapi64.dll (Layover reports an NVIDIA card, for DLSS) and calls a function this
+                   # Wine's nvapi64 does not have: a call to address 0, "Unable to launch game". Without the
+                   # DLL the launcher skips its NVIDIA questions.
+                   "Launcher.exe": ("nvapi64", "nvapi")}
+
+
+def install_dxmt_helpers(cfg):
+    """Put DXMT's Direct3D 10/11 DLLs into system32 as native DLLs and point the programs in DXMT_HELPERS at
+    them. Safe to call before every launch (a prefix update puts Wine's placeholders back); does nothing once
+    in place. Returns True when it changed something."""
+    src_dir = os.path.join(core.ENGINE_RENDERERS, "dxmt", "wine", "x86_64-windows")
+    sys32 = os.path.join(core.PREFIX, "drive_c", "windows", "system32")
+    changed = False
+    for name in DXMT_HELPER_DLLS:
+        try:
+            with open(os.path.join(src_dir, name + ".dll"), "rb") as f:
+                data = bytearray(f.read())
+        except OSError:
+            return False
+        data[0x40:0x51] = bytes(17)   # without the mark Wine treats the file as a native DLL
+        dst = os.path.join(sys32, name + ".dll")
+        try:
+            with open(dst, "rb") as f:
+                same = f.read() == data
+        except OSError:
+            same = False
+        if not same:
+            with open(dst + ".new", "wb") as f:
+                f.write(data)
+            os.replace(dst + ".new", dst)
+            changed = True
+    for exe in DXMT_HELPERS:
+        key = "Software\\Wine\\AppDefaults\\" + exe + "\\DllOverrides"
+        if registry_value(key, "dxgi") != "native":
+            for name in DXMT_HELPER_DLLS:
+                reg_add(cfg, "HKCU\\" + key, name, "native")
+            changed = True
+    # shims/cefinproc: Chromium programs whose window stays empty because the GPU process draws it (see
+    # version.c). Our version.dll goes next to the program and is loaded in place of Wine's.
+    shim = os.path.join(core.HERE, "shims", "cefinproc", "version.dll")
+    for exe, folder in CEF_INPROC_PROGRAMS.items():
+        dst_dir = os.path.join(core.PREFIX, "drive_c", *folder)
+        if not (os.path.isfile(shim) and os.path.isdir(dst_dir)):
+            continue
+        dst = os.path.join(dst_dir, "version.dll")
+        with open(shim, "rb") as f:
+            data = f.read()
+        if not os.path.isfile(dst) or open(dst, "rb").read() != data:
+            with open(dst, "wb") as f:
+                f.write(data)
+            changed = True
+        key = "Software\\Wine\\AppDefaults\\" + exe + "\\DllOverrides"
+        if registry_value(key, "version") != "native,builtin":
+            reg_add(cfg, "HKCU\\" + key, "version", "native,builtin")
+            changed = True
+    for exe, dlls in NO_D3D_PROGRAMS.items():
+        key = "Software\\Wine\\AppDefaults\\" + exe + "\\DllOverrides"
+        if registry_value(key, dlls[0]) != "":
+            for name in dlls:
+                reg_add(cfg, "HKCU\\" + key, name, "")
+            changed = True
+    return changed
+
+
+# Windows functions that newer programs call and this Wine build (10.0) does not have. Each becomes another
+# name for a function the DLL already has that takes its arguments the same way and answers "no":
+# user32's IsWindowRedirectedForPrint is a stub that returns FALSE without touching its arguments.
+# 2026-12-23: Chromium 143 inside Rockstar's SocialClubHelper.exe (the launcher's sign-in page) delay-loads
+# user32!IsWindowArranged when it creates its window; the import failed and the browser crashed ("Program
+# Error: SocialClubHelper.exe"). GetPointerDevice and GetPointerPenInfo are the other two it imports that way.
+WINE_API_FILLS = {
+    "user32.dll": {"IsWindowArranged": "IsWindowRedirectedForPrint", "GetPointerDevice": "IsWindowRedirectedForPrint",
+                   "GetPointerPenInfo": "IsWindowRedirectedForPrint"},
+    # no arguments, returns 1 (a success code as an HRESULT); the same browser and socialclub.dll import it
+    "uiautomationcore.dll": {"UiaDisconnectAllProviders": "UiaClientsAreListening"},
+}
+
+
+def install_api_fills():
+    """Add the WINE_API_FILLS exports to the engine's 64-bit DLLs (pepatch keeps <dll>.orig). Does nothing once
+    they are there. Programs that are already running keep the old file. Returns the names added."""
+    added = []
+    for dll, aliases in WINE_API_FILLS.items():
+        path = os.path.join(core.WINE_RES, "lib", "wine", "x86_64-windows", dll)
+        try:
+            added += pepatch.add_export_aliases(path, aliases)
+        except (OSError, ValueError, struct.error) as e:
+            core.warn(f"could not add missing Windows functions to {dll}: {e}")
+    return added
 
 
 def ags_shim_overlay_path():

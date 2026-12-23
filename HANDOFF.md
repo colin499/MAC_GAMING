@@ -1,6 +1,42 @@
 # Handoff notes (2026-11-13 evening: Spider-Man 2 freeze + frame-rate study; 2026-11-13: Spider-Man 2 flat ground fixed; 2026-11-12: battery saver + shader swap; 2026-11-01: library app + generic backend; 2026-10-31: symbiote stall root cause + pool fix)
 
 
+## Red Dead Redemption 2 starts (2026-12-23; reached the menu and ran 11 minutes in a 1280x720 window, the user quit; no real play yet)
+
+AppID 1174180, renderer d3dmetal. Launch chain: Steam -> PlayRDR2.exe -> Rockstar `Launcher.exe` ->
+`SocialClubHelper.exe` (CEF, Chromium 143) -> `RDR2.exe`. Seven separate faults, in the order met:
+
+1. Rockstar's installer (`Rockstar-Games-Launcher.exe /s /t`) hung at "preparing to install" after it had
+   installed everything. Force-quit once by hand; Steam carried on. Not automated.
+2. `Launcher.exe` draws with Direct2D; Wine's d2d1 needs `D3D11CoreCreateDevice`/ID3D10Device, which D3DMetal's
+   d3d11 does not have ("Unable to launch game"). Fix: `wineenv.install_dxmt_helpers` puts DXMT's
+   dxgi/d3d11/d3d10core (builtin marker stripped) into system32 and sets AppDefaults\Launcher.exe to native.
+   Dead ends: a d3d10core bridge onto D3DMetal (GetBuffer fails), wined3d (no feature level).
+3. `SocialClubHelper.exe` crashed (breakpoint in libcef): Chromium delay-loads `user32!IsWindowArranged`,
+   missing in Wine 10. Fix: `layoverlib/pepatch.py` adds export aliases to the engine's user32.dll and
+   uiautomationcore.dll (`wineenv.WINE_API_FILLS`, originals kept as `<dll>.orig`).
+4. Its GPU process crashed three times, the page load timed out and sign-in failed. Fix: d3d11/d3d9/d3d12
+   disabled for SocialClubHelper.exe (`NO_D3D_PROGRAMS`), so it draws in software.
+5. The sign-in window existed but was empty: Chromium's GPU process draws into the browser process's window,
+   which Wine's Mac driver never shows. Fix: `shims/cefinproc/version.dll`, copied next to the helper, edits
+   the browser's command line in place to `--in-process-gpu --disable-gpu` (Wine's GetCommandLineW returns a
+   saved pointer, so the text must change where it lies). Checked: no `--type=gpu-process` afterwards and the
+   user could sign in.
+6. After sign-in `Launcher.exe` called address 0 right after loading nvapi64.dll (Layover reports an NVIDIA
+   card for DLSS). Fix: nvapi64 disabled for Launcher.exe (same table).
+7. `RDR2.exe` picks Vulkan on first run and dies after 10 s (exit 0xc0000005). Fix:
+   `gameprofiles.force_dx12` rewrites `Documents/Rockstar Games/Red Dead Redemption 2/Settings/system.xml`
+   to `kSettingAPI_DX12` before each launch. The file only exists after the first run, so a fresh prefix still
+   fails once. Not re-run since it was made automatic (the hand edit is what was tested).
+
+Still open: launcher log shows "Code: 145" (ERROR_CATEGORY_LAUNCHER) on a net thread at every launch; the game
+starts anyway. `[dx12] Failed to CreateDXGIFactory2` in launcher.log is the launcher's own probe on DXMT, harmless
+so far. Rockstar's windows open behind others and on the Desktop space, not over a full-screen terminal:
+`tools/dev/raisewin.c` raises one by title (used by hand here; `raise_steam_dialog` uses it for Steam's
+Install/Uninstall boxes, untested in real use). Graphics settings untuned (safe defaults). Spider-Man 2 has
+not been re-run since the system32 and user32 changes: run `./layover check 2651280`.
+
+
 ## Code split into layoverlib/, `layover check`, charger warning (2026-12-22 evening; start-up verified with `layover check`, play not yet)
 
 The user approved two clean-ups and reported "during a fight it got slower". All three were done while the

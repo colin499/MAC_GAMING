@@ -120,6 +120,35 @@ def prefix_documents():
     return os.path.join(users, os.environ.get("USER", "user"), "Documents")
 
 
+# Games that choose Vulkan on their own and must be put on DirectX 12 before they start: {appid: settings
+# file under Documents}. Red Dead Redemption 2 writes kSettingAPI_Vulkan on its first run and then dies ten
+# seconds after its window opens ("Game exited with code 0xc0000005" in Rockstar's launcher.log, 2026-12-23);
+# with kSettingAPI_DX12 it runs on D3DMetal. The file only exists after the first run, so the very first
+# launch still fails once and the second one works.
+FORCE_DX12_XML = {
+    "1174180": ("Rockstar Games", "Red Dead Redemption 2", "Settings", "system.xml"),
+}
+
+
+def force_dx12(appid):
+    """Rewrite the game's settings file from Vulkan to DirectX 12 where FORCE_DX12_XML lists it. True if changed."""
+    rel = FORCE_DX12_XML.get(str(appid))
+    if not rel:
+        return False
+    path = os.path.join(prefix_documents(), *rel)
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except (OSError, UnicodeDecodeError):
+        return False
+    if "kSettingAPI_Vulkan" not in text:
+        return False
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text.replace("kSettingAPI_Vulkan", "kSettingAPI_DX12"))
+    core.ok("switched the game's settings from Vulkan to DirectX 12")
+    return True
+
+
 def profile_ini_path(spec, game=None):
     if spec.startswith("Documents/"):
         return os.path.join(prefix_documents(), spec[len("Documents/"):])
