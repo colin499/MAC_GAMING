@@ -1,6 +1,50 @@
 # Handoff notes (2026-11-13 evening: Spider-Man 2 freeze + frame-rate study; 2026-11-13: Spider-Man 2 flat ground fixed; 2026-11-12: battery saver + shader swap; 2026-11-01: library app + generic backend; 2026-10-31: symbiote stall root cause + pool fix)
 
 
+## Code split into layoverlib/, `layover check`, charger warning (2026-12-22 evening; start-up verified with `layover check`, play not yet)
+
+The user approved two clean-ups and reported "during a fight it got slower". All three were done while the
+user was away from the Mac; afterwards `./layover check 2651280` was run three times (19:12-19:17). Third run
+passed: Steam started, game process after 24 s, launcher window up, "Successfully found GPU Driver Info", DLSS
+init Success, no message window, game and Steam closed again. That confirms the split's `play`/`steam` path and
+the shim-side GPU registration (shim log: `gpu identity: ... registered (enum 0, class 0)`): **the two warning
+windows are gone**. The first two runs exposed two faults in the check itself, both fixed: Steam's
+"waiting for user response" is passed through for a second at every launch (now it must last four looks, after
+30 s), and the game's "[Settings]" lines only come after PLAY (marker replaced by "[NxUpscaler] ... init").
+Still not run since the split: actual play past the launcher, `watch`'s long loop, `setup`, `app`, `shot`.
+
+* **`layover` is now a 22-line entry script; the code is the `layoverlib/` package** (core, wineenv, steamdata,
+  compatcheck, gameprofiles, shaderfix, watchdog, commands, macapp, startcheck, cli). The split was mechanical
+  (a script cut the file at its section headings and rewrote every cross-module name to `module.NAME`; 919
+  rewrites, checked against Python's own symbol table). No function body changed apart from those names and
+  three `__file__` uses (now `core.HERE` / `core.SCRIPT`). Modules import the ones they need at the top when
+  those come earlier in the list, at the bottom when they come later (they import each other). The entry
+  script copies every name into itself, so `tools/dev/bench.sh`, `mbench.sh` and `run_in_prefix.py` (which
+  load `layover` as a module) work unchanged. Verified: 24 read-only commands (library, library --json, compat,
+  profile, game, config, flight, doctor, controller, logs, error paths, help texts) give the same output before
+  and after, apart from clock, free-disk and battery values; every global name and every `module.NAME` resolves.
+  NOT verified by running: `play`, `watch`, `steam`, `setup`, `app`, `shot`, `shaderfix` builds. The one-file
+  version from before the split is at `~/Library/Application Support/Layover/backups/layover-before-split-2026-12-22.py`.
+* **`layover check <game>`** (layoverlib/startcheck.py): runs `play`, then every 4 s looks at the game's
+  processes, the prefix's windows (tools/dev/winlist.c now also prints each window's exe) and the game's own log;
+  ends at the first message window (class #32770, not Steam's) or `fail` pattern, or passes once the window is
+  up and all `expect` patterns were seen and 15 more seconds stayed quiet; then closes the game (WM_CLOSE first,
+  taskkill /F for what remains; Steam too if the check started it). Per-game patterns are in
+  `startcheck.STARTUP` (only Spider-Man 2 so far: "Successfully found GPU Driver Info", "[NxUpscaler] ... init"; fail on "Failed to get GPU Driver Info" and a DLSS init FAIL). Tested: the parser on a saved window
+  list, winlist.exe built and run in the idle prefix (empty list), `check nosuch` -> exit 3. Real launches: see above.
+* **The slowdown in the fight (17:24, user's report).** Shim log d3d12-2026-12-22_16-52-10.log + watch.log:
+  fights ran at 36-48 fps (2056x1285, DLSS Quality) from 16:59; the battery went 29 % -> 6 % between 16:53 and
+  17:26 while pmset said "charging"; at 6-7 % the frame rate fell to 20-25 fps and ExecuteCommandLists time
+  tripled (0.5 -> 1.5 ms); the game was closed at 17:26:59. No STALL line, no thermal warning in the log.
+  Reading (a correlation, not proven): the power source during that session gave roughly 35 W less than the
+  Mac drew, and macOS slowed the machine near empty. Afterwards the Mac was on the 140 W Apple adapter and
+  charging at ~106 W, and pmset's log shows plug events 17:45-17:52. Which charger/cable was in use during
+  play is a question for the user. Added: the watchdog logs `power: battery fell from X% to Y% on the charger`
+  and posts one notification when the level has dropped 5 points while plugged in (watchdog.adapter_watts()).
+  Separately: 36-48 fps in fights at 2056x1285 DLSS Quality is the normal cost of that resolution (see the
+  frame-rate table below); DLSS Performance or 1728x1117 brings fights back up.
+
+
 ## DLSS on MetalFX for Spider-Man 2 (2026-12-22): works, the user has not judged the picture yet
 
 The user asked for better graphics. Done: the game runs DLSS through D3DMetal 3.0's NGX layer (MetalFX temporal
@@ -17,10 +61,14 @@ What it took (all in `layover`, per-game `d3dmetal_identity nvidia`, set for 265
   has `wine/` beside `external/`, so the redirect missed and the 1 KB system32 stub was checked. Fix:
   `ensure_nvngx_link()` makes `renderers/d3dmetal/external/wine -> ../wine`.
 * With the NVIDIA vendor the "GPU Driver Info" step found no matching adapter ("No installed graphics card" plus an
-  old-driver warning, minimum 566.36). `register_nvidia_gpu()` imports Enum\PCI\VEN_10DE&DEV_2684... and
-  Control\Class\{4D36E968-...}\0007 (DriverVersion 32.0.15.7283) at every `layover play`, after the prefix has
-  booted: Wine deletes foreign display entries under Enum\PCI and the Class key at each boot, and the game does not
-  look at other enumerators (an Enum\LAYOVER entry was ignored).
+  old-driver warning, minimum 566.36). The entry (Enum\PCI\VEN_10DE&DEV_2684... and
+  Control\Class\{4D36E968-...}\0007, DriverVersion 32.0.15.7283) is written by the d3d12 shim in DllMain
+  (`register_gpu_identity`, env `LAYOVER_GPU_REG=10DE:2684:<version>` from write_shim_env; log line "gpu identity:").
+  The shim loads about 0.7 s before the game's lookup. First version (morning) imported a .reg from `layover play`
+  a few seconds after Steam started: it worked in four test launches and then failed for the user at 16:52, because
+  Wine deletes foreign display entries under Enum\PCI and the Class key when it rebuilds its device list during
+  prefix boot, which can happen after the import. The game does not look at other enumerators (an Enum\LAYOVER
+  entry was ignored).
 * The identity is part of the launch fingerprint (`LAYOVER_D3DMETAL_IDENTITY`), so Steam restarts when it changes.
 
 Measured only once, on battery, cap lifted, 2056x1285 DLSS Performance (1028x643 internal), in the city at the

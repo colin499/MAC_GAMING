@@ -136,9 +136,10 @@ known desktop vendor (Layover's AGS replacement then stands in for AMD's driver 
 and sets `D3DM_ENABLE_METALFX=1`, so the game offers DLSS and D3DMetal runs it on Apple's MetalFX temporal
 upscaler instead of FSR. Two things Layover does for this identity: it links `renderers/d3dmetal/external/wine`
 to `../wine` (this Wine build checks `nvngx.dll`'s signature at CrossOver's path; without the link DLSS start-up
-fails with `NVSDK_NGX_Result_FAIL_FeatureNotSupported`), and at every launch it writes an NVIDIA display-adapter
-driver entry into the prefix registry (Wine drops it at each boot; without it Spider-Man 2 shows "No installed
-graphics card" and an old-driver warning). In Spider-Man 2 the upscaler is the registry value `UpscaleMethod`
+fails with `NVSDK_NGX_Result_FAIL_FeatureNotSupported`), and the d3d12 shim writes an NVIDIA display-adapter
+driver entry into the prefix registry as the game starts (`LAYOVER_GPU_REG`; Wine drops foreign display entries
+whenever it rebuilds its device list; without the entry Spider-Man 2 shows "No installed graphics card" and an
+old-driver warning). In Spider-Man 2 the upscaler is the registry value `UpscaleMethod`
 (2 = DLSS, 3 = FSR) or Display settings in the game. `d3dmetal_identity default` goes back to FSR.
 
 Other settings (`./layover config`): `msync` (faster sync, on), `metal_hud` (FPS overlay), `fps_cap`
@@ -242,6 +243,7 @@ shows the state; `./layover shot` saves a frame from inside the game.
 
 ```bash
 ./layover doctor      # health check
+./layover check <game>  # start the game, watch its first minute for message windows and errors, close it again
 ./layover logs        # newest log (launch or per-run d3d12 shim); Steam's own logs are in the prefix under Steam/logs
 ./layover kill        # close running games cleanly, then stop Steam and everything in the Windows prefix
 ./layover update-steam  # let the Steam client update itself, then re-install the wrapper
@@ -258,13 +260,28 @@ notification. The shim itself logs a `frame:` line every 5 s (time per frame ins
 ExecuteCommandLists and fence waits) and a `STALL`/`RECOVERED` line with host memory and the game's working
 set. Send those two files along when it happens.
 
+**A game gets slower the longer you play on the charger:** look at the battery. A charger or cable that
+delivers less than the game draws lets the battery empty while it says "charging", and near empty the Mac
+slows down (Spider-Man 2 went from 45 to 20 fps at 6 %). The watchdog posts a notification when the battery
+has fallen 5 points while plugged in; use the 140 W charger with its own cable, or lower the frame cap.
+
+**After changing a setting or the shim:** `layover check <game>` starts the game, waits for its process and
+window, reads what the game's own log says about its start (for Spider-Man 2: graphics driver found, upscalers
+set up, DLSS not failed), reports any message window with its text, and closes the game again (Steam too, if it
+was not running before). It never loads a save.
+
 Compatibility lookups: codeweavers.com/compatibility (same Wine code), applegamingwiki.com,
 and dxmt.report for DXMT-specific game notes.
 
 ## Layout
 
 ```
-layover            the program (Python 3, no dependencies beyond macOS); `library --json` is what Layover.app reads
+layover            the command (Python 3, no dependencies beyond macOS); `library --json` is what Layover.app reads
+layoverlib/        its code, one module per subject: core (constants, config, messages), wineenv (the Wine
+                   environment, registry, engine), steamdata (Steam's files, library, covers), compatcheck,
+                   gameprofiles, shaderfix, watchdog (`layover watch`), commands, macapp (Layover.app),
+                   startcheck (`layover check`), cli (the argument parser). A name from another module is
+                   written module.NAME; the `layover` file re-exports every name for the scripts in tools/dev
 app/LayoverApp/    the library window (Swift, AppKit; `layover app` compiles it into ~/Applications/Layover.app);
                    fixtures/ holds saved library documents for `LayoverApp --mock ... --snapshot`
 wrapper/           steamwebhelper wrapper: prebuilt .exe plus C source (rebuilds with brew's mingw-w64)

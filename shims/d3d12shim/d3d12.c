@@ -1306,6 +1306,44 @@ static void load_env_file(void)
     }
     fclose(f);
 }
+// LAYOVER_GPU_REG=VVVV:DDDD:driver-version (set for the "nvidia" D3DMetal identity): give that adapter a display
+// driver entry in the registry before the game looks for one. Spider-Man 2 matches its DXGI adapter against
+// Enum\PCI and reads DriverVersion from the Class key; without a match it shows "No installed graphics card" and
+// an old-driver warning. Wine deletes foreign display entries whenever it rebuilds its device list (at prefix boot,
+// at a moment a launcher script cannot time), so the entry is written here, in the game's own process.
+static void register_gpu_identity(void)
+{
+    static const char guid[] = "{4D36E968-E325-11CE-BFC1-08002BE10318}";
+    char v[64], desc[128] = "Apple GPU", hw[96], key[256], drv[64], match[48], multi[100]; unsigned ven = 0, dev = 0; char *ver; HKEY k; LONG r1, r2 = -1;
+    if (!GetEnvironmentVariableA("LAYOVER_GPU_REG", v, sizeof v) || sscanf(v, "%x:%x:", &ven, &dev) != 2 || !(ver = strrchr(v, ':'))) return;
+    ver++;
+    GetEnvironmentVariableA("D3DM_DEVICE_DESCRIPTION", desc, sizeof desc);
+    snprintf(hw, sizeof hw, "PCI\\VEN_%04X&DEV_%04X&SUBSYS_00000000&REV_00", ven, dev);
+    snprintf(key, sizeof key, "System\\CurrentControlSet\\Enum\\%s\\00000000", hw);
+    snprintf(drv, sizeof drv, "%s\\0007", guid);
+    r1 = RegCreateKeyExA(HKEY_LOCAL_MACHINE, key, 0, NULL, 0, KEY_WRITE, NULL, &k, NULL);
+    if (r1 == ERROR_SUCCESS) {
+        memset(multi, 0, sizeof multi); strcpy(multi, hw);   // REG_MULTI_SZ: one string, two terminators
+        RegSetValueExA(k, "Class", 0, REG_SZ, (const BYTE *)"Display", 8);
+        RegSetValueExA(k, "ClassGUID", 0, REG_SZ, (const BYTE *)guid, sizeof guid);
+        RegSetValueExA(k, "DeviceDesc", 0, REG_SZ, (const BYTE *)desc, (DWORD)strlen(desc) + 1);
+        RegSetValueExA(k, "Driver", 0, REG_SZ, (const BYTE *)drv, (DWORD)strlen(drv) + 1);
+        RegSetValueExA(k, "HardwareID", 0, REG_MULTI_SZ, (const BYTE *)multi, (DWORD)strlen(hw) + 2);
+        RegCloseKey(k);
+        snprintf(key, sizeof key, "System\\CurrentControlSet\\Control\\Class\\%s", drv);
+        r2 = RegCreateKeyExA(HKEY_LOCAL_MACHINE, key, 0, NULL, 0, KEY_WRITE, NULL, &k, NULL);
+        if (r2 == ERROR_SUCCESS) {
+            snprintf(match, sizeof match, "PCI\\VEN_%04X&DEV_%04X", ven, dev);
+            RegSetValueExA(k, "DriverDate", 0, REG_SZ, (const BYTE *)"1-30-2025", 10);
+            RegSetValueExA(k, "DriverDesc", 0, REG_SZ, (const BYTE *)desc, (DWORD)strlen(desc) + 1);
+            RegSetValueExA(k, "DriverVersion", 0, REG_SZ, (const BYTE *)ver, (DWORD)strlen(ver) + 1);
+            RegSetValueExA(k, "MatchingDeviceId", 0, REG_SZ, (const BYTE *)match, (DWORD)strlen(match) + 1);
+            RegSetValueExA(k, "ProviderName", 0, REG_SZ, (const BYTE *)"NVIDIA", 7);
+            RegCloseKey(k);
+        }
+    }
+    LOG("gpu identity: %s driver %s registered (enum %ld, class %ld; 0 = ok)", hw, ver, (long)r1, (long)r2);
+}
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
 {
     if (reason == DLL_PROCESS_ATTACH) {
@@ -1336,6 +1374,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         diag_install(); prof_install();
         shader_swap_install();
         { char exe[MAX_PATH]; GetModuleFileNameA(NULL, exe, sizeof exe); LOG("d3dlog loaded in %s (pid %lu) tsshim=%d verbose=%d", exe, (unsigned long)GetCurrentProcessId(), tsshim, verbose); }
+        register_gpu_identity();
         install_window_guard();
         CreateThread(NULL, 0, stats_thread, NULL, 0, NULL);   // 5-second pool usage line always; the rest only when logging
     }
