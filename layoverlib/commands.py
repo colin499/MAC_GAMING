@@ -286,7 +286,7 @@ def cmd_play(args):
         return
     require_setup()
     gameprofiles.apply_profile_if_pending(cfg, g["appid"])
-    gameprofiles.force_dx12(g["appid"])
+    gameprofiles.prepare_game_xml(g["appid"])
     if g["appid"] in shaderfix.SHADERFIX:
         seeded = shaderfix.shaderfix_seed(g["appid"], g)
         b, _, f = shaderfix.shaderfix_build(g["appid"])
@@ -310,6 +310,10 @@ def cmd_play(args):
         restart = f"{g['name']} needs retina {'on' if fp['retina'] else 'off'}; Steam was started with it {'on' if state.get('retina') else 'off'}"
     elif core.steam_running() and state and state.get("env", {}) != fp["env"]:
         restart = f"{g['name']}'s renderer settings differ from the ones Steam was started with"
+    want_si = gameprofiles.steam_input_wanted(g["appid"])
+    fix_si = want_si is not None and gameprofiles.steam_input_setting(g["appid"]) != ("2" if want_si else "0")
+    if fix_si and core.steam_running() and not restart:
+        restart = f"{g['name']} needs Steam Input {'on' if want_si else 'off'}, which Steam only reads when it starts"
     if restart:
         core.info(restart + ". Restarting Steam.")
         wineenv.wineserver_kill(cfg)
@@ -317,6 +321,9 @@ def cmd_play(args):
             if not core.steam_running():
                 break
             time.sleep(1)
+    if fix_si and not core.steam_running() and not core.prefix_running():
+        if gameprofiles.set_steam_input(g["appid"], want_si):
+            core.ok(f"Steam Input turned {'on' if want_si else 'off'} for {g['name']}")
     if core.steam_running():
         wineenv.install_d3d12_shim()
         wineenv.install_dxmt_helpers(cfg)

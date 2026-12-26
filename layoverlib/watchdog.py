@@ -23,15 +23,20 @@ WATCH_PID = os.path.join(core.ROOT, "watch.pid")
 
 
 def game_host_pid():
-    """Host pid of the game exe running in our prefix (the Wine process for steamapps/common/...exe)."""
-    out = core.sh(["ps", "-axo", "pid=,command="])
+    """Host pid of the game exe running in our prefix (the Wine process for steamapps/common/...exe). With several
+    (Red Dead Redemption 2: PlayRDR2.exe stays alive next to RDR2.exe) the one using the most memory is the game."""
+    out = core.sh(["ps", "-axo", "pid=,rss=,command="])
+    best = None
     for line in out.splitlines():
-        if wineenv.is_game_process(line):
+        parts = line.split(None, 2)
+        if len(parts) == 3 and wineenv.is_game_process(parts[0] + " " + parts[2]):
             try:
-                return int(line.split(None, 1)[0])
+                cand = (int(parts[1]), int(parts[0]))
             except ValueError:
-                pass
-    return None
+                continue
+            if best is None or cand > best:
+                best = cand
+    return best[1] if best else None
 
 
 def background_cpu():
@@ -87,10 +92,12 @@ def shim_presents(path):
             tail = f.read().decode(errors="replace")
     except OSError:
         return None
-    m = None
-    for m in re.finditer(r"^(\d\d:\d\d:\d\d)\.\d+ \[\d+\] stats: presents=(\d+)", tail, re.M):
-        pass
-    return (int(m.group(2)), m.group(1)) if m else None
+    # One log can hold several processes' lines (Rockstar's launcher loads the shim too and reports presents=0
+    # every five seconds): keep each writer's last line and take the one that presents the most.
+    lastby = {}
+    for m in re.finditer(r"^(\d\d:\d\d:\d\d)\.\d+ \[(\d+)\] stats: presents=(\d+)", tail, re.M):
+        lastby[m.group(2)] = (int(m.group(3)), m.group(1))
+    return max(lastby.values()) if lastby else None
 
 
 def host_memory():
@@ -307,6 +314,14 @@ def cmd_watch(args):
             caf = keep_awake(pid)
             last = None; good = 0; stalled = False
             continue
+        if minute % 12 == 1:   # a wrapper exe that stays alive (PlayRDR2.exe): move on to the real game once it runs
+            big = game_host_pid()
+            if big and big != pid:
+                w(f"watch: following {name} as pid {big} (pid {pid} is its starter)")
+                pid = big
+                if caf and caf.poll() is None:
+                    caf.terminate()
+                caf = keep_awake(pid)
         batt = wineenv.on_battery()
         cap = wineenv.effective_fps_cap(wcfg, args.game, batt)
         if cap != live_cap:

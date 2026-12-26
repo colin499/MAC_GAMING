@@ -1,6 +1,32 @@
 # Handoff notes (2026-11-13 evening: Spider-Man 2 freeze + frame-rate study; 2026-11-13: Spider-Man 2 flat ground fixed; 2026-11-12: battery saver + shader swap; 2026-11-01: library app + generic backend; 2026-10-31: symbiote stall root cause + pool fix)
 
 
+## Red Dead Redemption 2: controller and screen size (2026-12-23 evening; checked from outside the game, the user has not yet confirmed by playing)
+
+* **Controller dead in the game** while Steam, Wine and macOS all saw it. Presses reached Wine's XInput (a probe
+  exe outside the game logged every change on slot 0 with the game in front), but inside `RDR2.exe` all four
+  slots of Wine's xinput9_1_0 were empty (read with ReadProcessMemory: no device path in its `.data`). Cause:
+  with Steam Input on (the default for this game), Steam's overlay hooks setupapi (`SetupDiGetClassDevs*`,
+  `SetupDiEnumDeviceInterfaces`...), hid.dll and `DirectInput8Create` in the game to hide the pad, but did NOT
+  hook `XInputGetState` in xinput9_1_0.dll, the only XInput library RDR2 imports (export bytes and the import
+  table entry both untouched). Wine's XInput lists devices inside the game's own process, so it found none.
+  Spider-Man 2 imports xinput1_4 and has `UseSteamControllerConfig "2"` in localconfig.vdf; it works.
+  Fix: profile key `steam_input: False` -> `gameprofiles.set_steam_input` writes `UseSteamControllerConfig "0"`
+  into the top-level `apps` block of localconfig.vdf (Steam stopped; `play` restarts Steam when it differs).
+  After the relaunch slot 0 inside the game holds the pad's device path. If it ever fails again, the other
+  untried value is "2" (forced on).
+* **Screen "keeps getting messed up":** exclusive fullscreen (system.xml `windowed 0`) under global retina
+  switches the display mode; after each switch to another app the window came back 1728x1118 at 0,66, which
+  the shim's window guard does not treat as fullscreen. Fix: profile `retina: False` + `GAME_XML`
+  (`prepare_game_xml`, formerly `force_dx12`) writes DX12, `windowed 2` (borderless) and 1728x1117 before
+  every launch. Relaunch: window at 0,0-1728,1117. A size picked in the game's menu is overwritten next launch.
+* `layover watch` followed `PlayRDR2.exe` (0 fps, 54 MB in the health lines): `game_host_pid` now takes the
+  game process with the most memory and the loop re-checks it each minute; `shim_presents` takes the busiest
+  writer in the shim log (Rockstar's launcher also writes `stats: presents=0` lines).
+* Tools used, not kept in the repo (scratchpad): probe exes for XInput changes + foreground window, export-byte
+  comparison (which functions Steam hooked), import-table reader, xinput `.data` dump.
+
+
 ## Red Dead Redemption 2 starts (2026-12-23; reached the menu and ran 11 minutes in a 1280x720 window, the user quit; no real play yet)
 
 AppID 1174180, renderer d3dmetal. Launch chain: Steam -> PlayRDR2.exe -> Rockstar `Launcher.exe` ->

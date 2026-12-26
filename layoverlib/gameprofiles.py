@@ -72,6 +72,22 @@ PROFILES = {
             "The first pass through each area hitches while D3DMetal compiles shaders; the second pass is smoother.",
         ],
     },
+    "1174180": {   # Red Dead Redemption 2 (DirectX 12 -> D3DMetal, through Rockstar's launcher)
+        # Retina off: the game sees a 1728x1117 display, so borderless at that size fills the screen with no
+        # display-mode switch (GAME_XML writes the window mode and size before every launch).
+        "settings": {"retina": False, "fps_cap": 60},
+        # Steam Input OFF (2026-12-23): with it on, Steam's overlay hid the pad from the game's device listing
+        # (hooks on setupapi/hid, found by comparing the first bytes of the exports inside RDR2.exe) but left
+        # xinput9_1_0.dll, the only XInput library this game imports, unhooked. Wine's XInput lists devices in
+        # the game's own process, so it found none: every slot empty while a probe outside the game saw each
+        # button press. Off = Steam hides nothing and the game reads the pad through Wine's XInput.
+        "steam_input": False,
+        "notes": [
+            "Plays borderless at 1728x1117; Layover sets that before every launch, so a size picked in the game's menu does not stick.",
+            "The controller goes straight to the game (Steam Input is off for it), so Steam's own button remapping does not apply here.",
+            "Starts through Rockstar's launcher: sign in there once; its windows can open behind others.",
+        ],
+    },
     "exe:*launcher*.exe": {
         "notes": ["Starts through a launcher window: click PLAY in it (keep the trackpad handy; a controller alone cannot)."],
     },
@@ -120,33 +136,99 @@ def prefix_documents():
     return os.path.join(users, os.environ.get("USER", "user"), "Documents")
 
 
-# Games that choose Vulkan on their own and must be put on DirectX 12 before they start: {appid: settings
-# file under Documents}. Red Dead Redemption 2 writes kSettingAPI_Vulkan on its first run and then dies ten
-# seconds after its window opens ("Game exited with code 0xc0000005" in Rockstar's launcher.log, 2026-12-23);
-# with kSettingAPI_DX12 it runs on D3DMetal. The file only exists after the first run, so the very first
-# launch still fails once and the second one works.
-FORCE_DX12_XML = {
-    "1174180": ("Rockstar Games", "Red Dead Redemption 2", "Settings", "system.xml"),
+# Settings files in the game's own XML that Layover puts right before every launch: {appid: (path under
+# Documents, [(regex, replacement), ...])}. Red Dead Redemption 2 (2026-12-23):
+# * it writes kSettingAPI_Vulkan on its first run and then dies ten seconds after its window opens ("Game exited
+#   with code 0xc0000005" in Rockstar's launcher.log); with kSettingAPI_DX12 it runs on D3DMetal. The file only
+#   exists after the first run, so the very first launch still fails once and the second one works.
+# * exclusive fullscreen (windowed 0) switches the display mode; after every switch to another app the game
+#   came back as a 1728x1118 window at 0,66 that the shim's window guard does not treat as fullscreen (the user:
+#   "I set it earlier but it keeps getting messed up"). Borderless (windowed 2) at the panel's size with retina
+#   off needs no mode switch, and the guard keeps a monitor-sized borderless window at the origin.
+GAME_XML = {
+    "1174180": (("Rockstar Games", "Red Dead Redemption 2", "Settings", "system.xml"), [
+        (r"kSettingAPI_Vulkan", "kSettingAPI_DX12"),
+        (r'(<windowed value=")\d+(")', r"\g<1>2\2"),
+        (r'(<screenWidth value=")\d+(")', r"\g<1>1728\2"),
+        (r'(<screenHeight value=")\d+(")', r"\g<1>1117\2"),
+        (r'(<screenWidthWindowed value=")\d+(")', r"\g<1>1728\2"),
+        (r'(<screenHeightWindowed value=")\d+(")', r"\g<1>1117\2"),
+    ]),
 }
 
 
-def force_dx12(appid):
-    """Rewrite the game's settings file from Vulkan to DirectX 12 where FORCE_DX12_XML lists it. True if changed."""
-    rel = FORCE_DX12_XML.get(str(appid))
-    if not rel:
+def prepare_game_xml(appid):
+    """Apply GAME_XML to the game's settings file (API, window mode, size). True if the file changed."""
+    spec = GAME_XML.get(str(appid))
+    if not spec:
         return False
-    path = os.path.join(prefix_documents(), *rel)
+    path = os.path.join(prefix_documents(), *spec[0])
     try:
         with open(path, encoding="utf-8") as f:
             text = f.read()
     except (OSError, UnicodeDecodeError):
         return False
-    if "kSettingAPI_Vulkan" not in text:
+    new = text
+    for pat, repl in spec[1]:
+        new = re.sub(pat, repl, new)
+    if new == text:
         return False
     with open(path, "w", encoding="utf-8") as f:
-        f.write(text.replace("kSettingAPI_Vulkan", "kSettingAPI_DX12"))
-    core.ok("switched the game's settings from Vulkan to DirectX 12")
+        f.write(new)
+    core.ok("game settings file put right (DirectX 12, borderless at the screen's size)")
     return True
+
+
+def steam_input_setting(appid):
+    """Steam's per-game Steam Input switch in localconfig.vdf: "0" off, "2" on, None = Steam's default."""
+    for p in steamdata.localconfig_paths():
+        with open(p, errors="replace") as f:
+            src = f.read()
+        m = re.search(r'\n\t"apps"\s*\{(.*?)\n\t\}', src, re.S)
+        b = m and re.search(r'\n\t\t"%s"\s*\{(.*?)\n\t\t\}' % re.escape(str(appid)), m.group(1), re.S)
+        v = b and re.search(r'"UseSteamControllerConfig"\s+"(\d+)"', b.group(1))
+        if v:
+            return v.group(1)
+    return None
+
+
+def set_steam_input(appid, on):
+    """Force Steam Input on or off for one game (localconfig.vdf, the top-level "apps" block). Only while Steam is
+    fully stopped: it rewrites the file on exit. Returns the number of files changed."""
+    if core.steam_running() or core.prefix_running():
+        core.die("Steam must be closed before its controller setting can be written (layover kill)", 6)
+    val, n = ("2" if on else "0"), 0
+    for p in steamdata.localconfig_paths():
+        with open(p, errors="replace") as f:
+            src = f.read()
+        line = f'\n\t\t\t"UseSteamControllerConfig"\t\t"{val}"'
+        m = re.search(r'\n\t"apps"\s*\{', src)
+        if not m:
+            end = src.rstrip().rfind("}")
+            new = src[:end].rstrip("\n") + f'\n\t"apps"\n\t{{\n\t\t"{appid}"\n\t\t{{{line}\n\t\t}}\n\t}}\n' + src[end:]
+        else:
+            close = re.search(r'\n\t\}', src[m.end():])
+            body = src[m.end():m.end() + close.start()]
+            b = re.search(r'(\n\t\t"%s"\s*\{)(.*?)(\n\t\t\})' % re.escape(str(appid)), body, re.S)
+            if b and re.search(r'"UseSteamControllerConfig"\s+"\d+"', b.group(2)):
+                inner = re.sub(r'("UseSteamControllerConfig"\s+")\d+(")', r"\g<1>" + val + r"\2", b.group(2), count=1)
+                body = body[:b.start()] + b.group(1) + inner + b.group(3) + body[b.end():]
+            elif b:
+                body = body[:b.start()] + b.group(1) + line + b.group(2) + b.group(3) + body[b.end():]
+            else:
+                body += f'\n\t\t"{appid}"\n\t\t{{{line}\n\t\t}}'
+            new = src[:m.end()] + body + src[m.end() + close.start():]
+        if new != src:
+            with open(p, "w") as f:
+                f.write(new)
+            n += 1
+    return n
+
+
+def steam_input_wanted(appid):
+    """What the game's profile says about Steam Input (True/False), or None when it has no opinion."""
+    prof = profile_for(appid) or {}
+    return prof.get("steam_input")
 
 
 def profile_ini_path(spec, game=None):
